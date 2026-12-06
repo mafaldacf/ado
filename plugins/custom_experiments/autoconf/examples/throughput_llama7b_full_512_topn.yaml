@@ -1,0 +1,14 @@
+# Copyright IBM Corporation 2025, 2026
+# SPDX-License-Identifier: MIT
+# The best configuration uses fewer GPUs than the largest feasible layout.
+entity:
+  model_name: llama-7b
+  method: full
+  gpu_model: NVIDIA-A100-80GB-PCIe
+  tokens_per_sample: 512
+  max_nodes: 4
+  gpus_per_node: 4
+  top_n: 5
+experiments:
+  - actuatorIdentifier: custom_experiments
+    experimentIdentifier: throughput_recommender
