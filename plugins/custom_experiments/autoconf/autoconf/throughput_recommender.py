@@ -57,7 +57,7 @@ REGRESSION_COLUMNS = [*FEATURE_COLUMNS, TARGET]
 # training measurements. BATCH_SIZES are per-device batch sizes; GPU_COUNTS
 # are total GPUs across the selected nodes.
 BATCH_SIZES = sorted([1, 2, 4, 8, 16, 32, 64, 128, 256])
-GPU_COUNTS = sorted([1, 2, 4, 8, 16])
+GPU_COUNTS = sorted([1, 2, 4, 8, 16, 32])
 
 # OPEN_CATEGORICAL is intentional: throughput_recommender accepts any model
 # name. For a name absent from the regressor's training data, AutoConf emits
@@ -86,6 +86,14 @@ MaxNodes = ConstitutiveProperty(
         interval=1,
     ),
 )
+MaxGPUs = ConstitutiveProperty(
+    identifier="max_gpus",
+    propertyDomain=PropertyDomain(
+        variableType=VariableTypeEnum.DISCRETE_VARIABLE_TYPE,
+        domainRange=[1, 1025],
+        interval=1,
+    ),
+)
 GPUsPerNode = ConstitutiveProperty(
     identifier="gpus_per_node",
     propertyDomain=PropertyDomain(
@@ -99,6 +107,14 @@ ModelVersion = ConstitutiveProperty(
     propertyDomain=PropertyDomain(
         variableType=VariableTypeEnum.CATEGORICAL_VARIABLE_TYPE,
         values=[THROUGHPUT_MODEL_VERSION],
+    ),
+)
+TopN = ConstitutiveProperty(
+    identifier="top_n",
+    propertyDomain=PropertyDomain(
+        variableType=VariableTypeEnum.DISCRETE_VARIABLE_TYPE,
+        domainRange=[1, 1025],
+        interval=1,
     ),
 )
 
@@ -116,13 +132,16 @@ def regressor_path(model_root: Path | None = None) -> Path:
     return (model_root or DEFAULT_MODEL_ROOT) / REGRESSOR_DIRECTORY
 
 
-def candidate_combinations(max_nodes: int, gpus_per_node: int) -> list[tuple[int, int]]:
+def candidate_combinations(
+    max_nodes: int, gpus_per_node: int, max_gpus: int | None = None
+) -> list[tuple[int, int]]:
     """Produce ordered, feasible (effective batch size, total GPUs) pairs.
 
     Args:
-        max_nodes: Maximum number of worker nodes available.
-        gpus_per_node: Number of GPUs available per worker node.
-
+        max_nodes: Maximum number of nodes.
+        gpus_per_node: GPUs available per node.
+        max_gpus: Optional cap on the total number of GPUs.
+        
     Returns:
         A list of (effective batch size, total GPUs) tuples, ordered by
         increasing effective batch size and then GPU count. Each tuple fits
@@ -135,10 +154,15 @@ def candidate_combinations(max_nodes: int, gpus_per_node: int) -> list[tuple[int
     """
     if max_nodes < 1 or gpus_per_node < 1:
         raise ValueError("max_nodes and gpus_per_node must be positive integers")
+    if max_gpus is not None and max_gpus < 1:
+        raise ValueError("max_gpus must be a positive integer")
 
-    max_gpus = min(GPU_COUNTS[-1], max_nodes * gpus_per_node)
+    available_gpus = max_nodes * gpus_per_node
+    if max_gpus is not None:
+        available_gpus = min(available_gpus, max_gpus)
+    max_gpus = min(GPU_COUNTS[-1], available_gpus)
     max_effective_batch_size = min(
-        BATCH_SIZES[-1] * GPU_COUNTS[-1], BATCH_SIZES[-1] * max_nodes * gpus_per_node
+        BATCH_SIZES[-1] * GPU_COUNTS[-1], BATCH_SIZES[-1] * available_gpus
     )
     effective_batch_sizes = []
     current = BATCH_SIZES[0] * GPU_COUNTS[0]
@@ -333,23 +357,39 @@ def select_best_candidate(
     valid_predictions: pd.Series,
     throughput_predictions: pd.Series,
     gpus_per_node: int = 8,
-) -> dict[str, bool | int | float]:
+    top_n: int = 1,
+) -> dict[str, bool | int | float | list[int] | list[float]]:
     """Select the first valid candidate with maximum predicted throughput.
 
+    The scalar output fields describe the best candidate. When ``top_n`` is
+    greater than one, the output also contains index-aligned ``topologies_*``
+    lists ranking the best candidate for each distinct total GPU count by
+    predicted throughput, highest first, limited to ``top_n`` entries. It also
+    contains ``baseline_*`` fields describing the best candidate at the smallest
+    feasible total GPU count, the percentage throughput gain and GPU and node
+    demand increase of the best candidate over that baseline, and
+    ``scaling_efficiency``: the throughput ratio divided by the GPU ratio, where
+    1.0 is linear scaling.
+
     Args:
-        candidates: DataFrame of candidate batch size and GPU configurations.
-        valid_predictions: Series of binary validity predictions (1 for valid).
-        throughput_predictions: Series of predicted throughput values for valid candidates.
-        gpus_per_node: Number of GPUs per worker node.
+        candidates: Candidate configurations with ``batch_size`` and
+            ``number_gpus`` columns.
+        valid_predictions: Classifier output, 1 for feasible candidates.
+        throughput_predictions: Regressor output for the feasible candidates,
+            in candidate order.
+        gpus_per_node: GPUs available per node.
+        top_n: Maximum number of ranked topologies to return.
 
     Returns:
-        A dictionary with ``can_recommend`` set to False when no valid
-        candidate with a finite predicted throughput exists. Otherwise,
-        ``can_recommend`` is True, together with the per-worker ``gpus``, the
-        number of ``workers``, the ``effective_batch_size``, the
-        ``per_device_batch_size`` and the ``estimated_throughput`` of the
-        selected candidate.
+        The recommendation, or ``{"can_recommend": False}`` when no candidate
+        is feasible.
+
+    Raises:
+        ValueError: If ``top_n`` is less than one.
     """
+    if top_n < 1:
+        raise ValueError("top_n must be a positive integer")
+
     valid_mask = np.asarray(valid_predictions) == 1
     valid_candidates = candidates.loc[valid_mask].copy()
     if valid_candidates.empty:
@@ -366,14 +406,91 @@ def select_best_candidate(
     batch_size = int(best["batch_size"])
     number_gpus = int(best["number_gpus"])
     workers = math.ceil(number_gpus / gpus_per_node)
-    return {
+    result: dict[str, bool | int | float | list[int] | list[float]] = {
         "can_recommend": True,
         "gpus": number_gpus // workers,
         "workers": workers,
+        "total_gpus": (number_gpus // workers) * workers,
         "effective_batch_size": batch_size,
         "per_device_batch_size": batch_size // number_gpus,
         "estimated_throughput": float(best["estimated_throughput"]),
     }
+    if top_n > 1:
+        result.update(_topology_fields(valid_candidates, result, gpus_per_node, top_n))
+    return result
+
+
+def _topology_fields(
+    valid_candidates: pd.DataFrame,
+    best: dict[str, bool | int | float | list[int] | list[float]],
+    gpus_per_node: int,
+    top_n: int,
+) -> dict[str, list[int] | list[float] | int | float]:
+    """Build the ``topologies_*`` and ``baseline_*`` output fields.
+
+    Args:
+        valid_candidates: Feasible candidates with an ``estimated_throughput``
+            column.
+        best: The recommendation for the best candidate.
+        gpus_per_node: GPUs available per node.
+        top_n: Maximum number of ranked topologies to return.
+
+    Returns:
+        The ranked topology lists and the comparison against the baseline, the
+        best candidate at the smallest feasible total GPU count.
+    """
+    ranked = valid_candidates.sort_values(
+        "estimated_throughput", ascending=False, kind="stable"
+    ).drop_duplicates("number_gpus")
+
+    layouts = []
+    for _, row in ranked.head(top_n).iterrows():
+        batch_size = int(row["batch_size"])
+        number_gpus = int(row["number_gpus"])
+        workers = math.ceil(number_gpus / gpus_per_node)
+        layouts.append(
+            {
+                "gpus": number_gpus // workers,
+                "workers": workers,
+                "total_gpus": (number_gpus // workers) * workers,
+                "effective_batch_size": batch_size,
+                "per_device_batch_size": batch_size // number_gpus,
+                "estimated_throughput": float(row["estimated_throughput"]),
+            }
+        )
+    fields = {
+        f"topologies_{key}": [layout[key] for layout in layouts] for key in layouts[0]
+    }
+
+    baseline = ranked.loc[ranked["number_gpus"].idxmin()]
+    baseline_gpus = int(baseline["number_gpus"])
+    baseline_workers = math.ceil(baseline_gpus / gpus_per_node)
+    baseline_throughput = float(baseline["estimated_throughput"])
+    fields.update(
+        {
+            "baseline_total_gpus": baseline_gpus,
+            "baseline_workers": baseline_workers,
+            "baseline_estimated_throughput": round(baseline_throughput, 2),
+            "throughput_gain_percent": round(
+                100.0
+                * (best["estimated_throughput"] - baseline_throughput)
+                / baseline_throughput,
+                2,
+            ),
+            "gpu_demand_increase_percent": round(
+                100.0 * (best["total_gpus"] - baseline_gpus) / baseline_gpus, 2
+            ),
+            "node_demand_increase_percent": round(
+                100.0 * (best["workers"] - baseline_workers) / baseline_workers, 2
+            ),
+            "scaling_efficiency": round(
+                (best["estimated_throughput"] / baseline_throughput)
+                / (best["total_gpus"] / baseline_gpus),
+                2,
+            ),
+        }
+    )
+    return fields
 
 
 def recommend_throughput(
@@ -386,7 +503,9 @@ def recommend_throughput(
     classifier: TabularPredictor,
     regressor: TabularPredictor,
     known_models: frozenset[str],
-) -> dict[str, bool | int | float]:
+    top_n: int = 1,
+    max_gpus: int | None = None,
+) -> dict[str, bool | int | float | list[int] | list[float]]:
     """Classify all candidates and regress throughput for feasible ones.
 
     Args:
@@ -408,7 +527,7 @@ def recommend_throughput(
     """
     mapped_model_name = map_valid_model_name(model_name)
     warn_if_unknown_model(mapped_model_name, known_models)
-    combos = candidate_combinations(max_nodes, gpus_per_node)
+    combos = candidate_combinations(max_nodes, gpus_per_node, max_gpus)
     candidates = pd.DataFrame(
         [
             {
@@ -431,20 +550,34 @@ def recommend_throughput(
         else pd.Series(dtype=float)
     )
     return select_best_candidate(
-        candidates, valid_predictions, throughput_predictions, gpus_per_node
+        candidates, valid_predictions, throughput_predictions, gpus_per_node, top_n
     )
 
 
 @custom_experiment(
     required_properties=[ModelName, TuningMethod, GPUModel, TokensPerSample],
-    optional_properties=[MaxNodes, GPUsPerNode, ModelVersion],
+    optional_properties=[MaxNodes, GPUsPerNode, MaxGPUs, ModelVersion, TopN],
     output_property_identifiers=[
         "can_recommend",
         "gpus",
         "workers",
+        "total_gpus",
         "effective_batch_size",
         "per_device_batch_size",
         "estimated_throughput",
+        "topologies_gpus",
+        "topologies_workers",
+        "topologies_total_gpus",
+        "topologies_effective_batch_size",
+        "topologies_per_device_batch_size",
+        "topologies_estimated_throughput",
+        "baseline_total_gpus",
+        "baseline_workers",
+        "baseline_estimated_throughput",
+        "throughput_gain_percent",
+        "gpu_demand_increase_percent",
+        "node_demand_increase_percent",
+        "scaling_efficiency",
     ],
     metadata={
         "description": "Recommend the feasible batch size and GPU configuration "
@@ -460,7 +593,9 @@ def throughput_recommender(
     max_nodes: int = 1,
     gpus_per_node: int = 8,
     model_version: str = THROUGHPUT_MODEL_VERSION,
-) -> dict[str, bool | int | float]:
+    top_n: int = 1,
+    max_gpus: int = GPU_COUNTS[-1],
+) -> dict[str, bool | int | float | list[int] | list[float]]:
     """Run the ADO custom experiment using cached AutoConf predictors.
 
     Args:
@@ -495,4 +630,6 @@ def throughput_recommender(
         classifier,
         regressor,
         known_models,
+        top_n,
+        max_gpus,
     )

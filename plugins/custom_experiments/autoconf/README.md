@@ -17,13 +17,32 @@ also returns `workers` (nodes), `gpus` (per node), `effective_batch_size`,
 `per_device_batch_size`, and `estimated_throughput` in dataset tokens per second.
 When no candidate is feasible, it returns only `can_recommend: false`.
 
+Set the optional `top_n` property to a value greater than 1 to also receive a
+ranking of the best candidate for each distinct total GPU count, ordered by
+predicted throughput (highest first) and limited to `top_n` entries. The ranking
+is returned as index-aligned lists: `topologies_gpus`, `topologies_workers`,
+`topologies_effective_batch_size`, `topologies_per_device_batch_size`, and
+`topologies_estimated_throughput`. The first entry matches the scalar outputs.
+`top_n` defaults to 1, which returns only the scalar outputs.
+
+With `top_n` greater than 1 the experiment also compares the best configuration
+against a baseline: the best candidate at the smallest feasible total GPU count.
+It returns `baseline_total_gpus`, `baseline_workers`,
+`baseline_estimated_throughput`, `throughput_gain_percent`,
+`gpu_demand_increase_percent` and `node_demand_increase_percent`. Each
+percentage is `100 * (best - baseline) / baseline`. It also returns
+`scaling_efficiency`, the throughput ratio divided by the total GPU ratio
+(`(best_throughput / baseline_throughput) / (best_gpus / baseline_gpus)`): 1.0
+is linear scaling, below 1.0 means the extra GPUs add less than their share, and
+above 1.0 is superlinear.
+
 The search is over the following candidates, tied to throughput model version
 4.1.0 and selected after post-processing the
 [`ado-sfttrainer.csv`](https://huggingface.co/datasets/ibm-research/LLMFineTuningBench/blob/main/ado-sfttrainer.csv)
 training dataset:
 
 - Per-device batch sizes: `[1, 2, 4, 8, 16, 32, 64, 128, 256]`
-- Total GPU counts: `[1, 2, 4, 8, 16]`
+- Total GPU counts: `[1, 2, 4, 8, 16, 32]`
 - Effective batch sizes: powers of two from 1 up to 4096, limited by the
   requested node capacity.
 
